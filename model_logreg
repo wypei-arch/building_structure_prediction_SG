@@ -1,0 +1,54 @@
+# -*- coding: utf-8 -*-
+"""
+Logistic Regression (ElasticNet) with nested CV and SMOTE
+"""
+
+from sklearn.linear_model import LogisticRegression
+from imblearn.pipeline import Pipeline
+from common import load_and_prepare_data, evaluate_model, DEFAULT_NUM_FEATURES
+
+# -----------------------------
+# Config
+# -----------------------------
+DATA_CSV = "data/Samples.csv"
+OUTPUT_XLSX = "./LR_evaluation_summary.xlsx"
+
+# Define pipeline
+pipe = Pipeline(
+    steps=[
+        (
+            "lr",
+            LogisticRegression(
+                penalty="elasticnet",
+                solver="saga",
+                max_iter=1000,
+                class_weight="balanced",
+                random_state=42,
+            ),
+        )
+    ]
+)
+
+param_grid = {
+    "lr__C": [0.1, 0.5, 1.0, 2.0, 5.0],
+    "lr__l1_ratio": [0.0, 0.25, 0.5, 0.75, 1.0],
+}
+
+# -----------------------------
+# Run
+# -----------------------------
+if __name__ == "__main__":
+    X, y, le, _ = load_and_prepare_data(DATA_CSV)
+    evaluate_model(
+        model=pipe,
+        param_grid=param_grid,
+        X=X,
+        y=y,
+        label_encoder=le,
+        num_features=DEFAULT_NUM_FEATURES,
+        n_splits=10,
+        random_state=42,
+        smote_k=3,
+        output_xlsx=OUTPUT_XLSX,
+        model_name="LR",
+    )

@@ -1,0 +1,45 @@
+# -*- coding: utf-8 -*-
+"""
+Support Vector Machine (SVM) with RBF kernel, nested CV, and SMOTE
+"""
+
+from sklearn.svm import SVC
+from imblearn.pipeline import Pipeline
+from common import load_and_prepare_data, evaluate_model, DEFAULT_NUM_FEATURES
+
+# -----------------------------
+# Config
+# -----------------------------
+DATA_CSV = "data/Samples.csv"
+OUTPUT_XLSX = "./SVM_RBF_evaluation_summary.xlsx"
+
+# Define pipeline
+pipe = Pipeline(
+    steps=[
+        ("svm", SVC(kernel="rbf", cache_size=1024, random_state=42))
+    ]
+)
+
+param_grid = {
+    "svm__C": [0.5, 1, 2, 5, 10],
+    "svm__gamma": ["scale", "auto", 0.1, 0.01, 0.001],
+}
+
+# -----------------------------
+# Run
+# -----------------------------
+if __name__ == "__main__":
+    X, y, le, _ = load_and_prepare_data(DATA_CSV)
+    evaluate_model(
+        model=pipe,
+        param_grid=param_grid,
+        X=X,
+        y=y,
+        label_encoder=le,
+        num_features=DEFAULT_NUM_FEATURES,
+        n_splits=10,
+        random_state=42,
+        smote_k=3,
+        output_xlsx=OUTPUT_XLSX,
+        model_name="SVM_RBF",
+    )

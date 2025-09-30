@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""
+Common utilities for model training and evaluation:
+- Data loading and preprocessing
+- Nested cross-validation (outer loop + inner GridSearch)
+- Metrics computation and per-class summaries
+- Export results to Excel
+"""
+
+import warnings
+from collections import defaultdict
+from typing import List, Tuple, Dict, Any
+
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import StratifiedKFold, GridSearchCV
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.metrics import (
+    classification_report,
+    f1_score,
+    accuracy_score,
+    cohen_kappa_score,
+    precision_score,
+    recall_score,
+    confusion_matrix,
+)
+from imblearn.over_sampling import BorderlineSMOTE
+
+
+# -----------------------------
+# Default Config
+# -----------------------------
+DEFAULT_NUM_FEATURES: List[str] = [
+    "Footprint_area",
+    "Footprint_perim",
+    "ratio_k",
+    "level_to_level_height",
+    "building_height",
+]
+DEFAULT_FUNC_COL = "function_type"
+DEFAULT_TARGET_COL = "Building_structural_type"
+
+
+def load_and_prepare_data(
+    csv_path: str,
+    func_col: str = DEFAULT_FUNC_COL,
+    target_col: str = DEFAULT_TARGET_COL,
+    num_features: List[str] = DEFAULT_NUM_FEATURES,
+) -> Tuple[pd.DataFrame, pd.Series, LabelEncoder, List[str]]:
+    """Load dataset, one-hot encode function column, and label-encode target."""
+    df = pd.read_csv(csv_path)
+    df = pd.get_dummies(df, columns=[func_col], prefix="func")
+
+    le = LabelEncoder()
+    df["__target__"] = le.fit_transform(df[target_col])
+
+    one_hot_cols = [c for c in df.columns if c.startswith("func_")]
+    X = df[num_features + one_hot_cols].copy()
+    y = df["__target__"].copy()
+
+    return X, y, le, one_hot_cols
+
+
+def evaluate_model(
+    model,
+    param_grid: Dict[str, Any],
+    X: pd.DataFrame,
+    y: pd.Series,
+    label_encoder: LabelEncoder,
+    num_features: List[str],
+    n_splits: int = 10,
+    random_state: int = 42,
+    smote_k: int = 3,
+    output_xlsx: str = "./evaluation_summary.xlsx",
+    model_name: str = "Model",
+) -> None:
+    """Run nested CV with SMOTE + GridSearch, compute metrics, and save results."""
+
+    warnings.filterwarnings("ignore", category=UserWarning)
+
+    outer_cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    fold_results = []
+    per_class_metrics = defaultdict(lambda: defaultdict(list))
+
+    fold_num = 1
+    for train_idx, test_idx in outer_cv.split(X, y):
+        X_train_raw, X_test_raw = X.iloc[train_idx], X.iloc[test_idx]
+        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+
+        # Scale numeric columns only
+        scaler = StandardScaler().fit(X_train_raw[num_features])
+        X_train_scaled = X_train_raw.copy()
+        X_test_scaled = X_test_raw.copy()
+        X_train_scaled[num_features] = scaler.transform(X_train_raw[num_features])
+        X_test_scaled[num_features] = scaler.transform(X_test_raw[num_features])
+
+        # Inner CV for hyperparameter tuning
+        inner_cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=random_state)
+        gs = GridSearchCV(
+            estimator=model,
+            param_grid=param_grid,
+            scoring="f1_weighted",
+            cv=inner_cv,
+            n_jobs=-1,
+            refit=True,
+        )
+        gs.fit(X_train_scaled, y_train)
+
+        best_estimator = gs.best_estimator_
+
+        # Resample training data with SMOTE
+        smote = BorderlineSMOTE(
+            random_state=random_state, kind="borderline-1", k_neighbors=smote_k
+        )
+        X_train_res, y_train_res = smote.fit_resample(X_train_scaled, y_train)
+
+        best_estimator.fit(X_train_res, y_train_res)
+
+        # Predictions
+        y_train_pred = best_estimator.predict(X_train_res)
+        y_pred = best_estimator.predict(X_test_scaled)
+
+        # Metrics
+        train_f1_weighted = f1_score(y_train_res, y_train_pred, average="weighted")
+        test_f1_macro = f1_score(y_test, y_pred, average="macro")
+        test_f1_weighted = f1_score(y_test, y_pred, average="weighted")
+        accuracy = accuracy_score(y_test, y_pred)
+        kappa = cohen_kappa_score(y_test, y_pred)
+        precision_macro = precision_score(y_test, y_pred, average="macro", zero_division=0)
+        precision_weighted = precision_score(
+            y_test, y_pred, average="weighted", zero_division=0
+        )
+        recall_macro = recall_score(y_test, y_pred, average="macro", zero_division=0)
+        recall_weighted = recall_score(y_test, y_pred, average="weighted", zero_division=0)
+        generalization_gap = train_f1_weighted - test_f1_weighted
+        overfit_ratio = generalization_gap / train_f1_weighted if train_f1_weighted > 0 else 0
+
+        fold_results.append(
+            {
+                "Fold": fold_num,
+                "Accuracy": accuracy,
+                "Precision (macro)": precision_macro,
+                "Recall (macro)": recall_macro,
+                "F1 (macro)": test_f1_macro,
+                "Precision (weighted)": precision_weighted,
+                "Recall (weighted)": recall_weighted,
+                "F1 (weighted)": test_f1_weighted,
+                "Kappa": kappa,
+                "Train F1 (weighted)": train_f1_weighted,
+                "Generalization Gap": generalization_gap,
+                "Overfitting Ratio": overfit_ratio,
+                **gs.best_params_,
+            }
+        )
+
+        # Per-class report
+        report = classification_report(
+            y_test,
+            y_pred,
+            target_names=label_encoder.classes_,
+            output_dict=True,
+            zero_division=0,
+        )
+        for cls in label_encoder.classes_:
+            cls_metrics = report.get(cls, {})
+            for metric in ["precision", "recall", "f1-score", "support"]:
+                per_class_metrics[cls][metric].append(cls_metrics.get(metric, 0))
+
+        # Per-class accuracy
+        cm = confusion_matrix(y_test, y_pred, labels=range(len(label_encoder.classes_)))
+        total = cm.sum()
+        for i, cls in enumerate(label_encoder.classes_):
+            tp = cm[i, i]
+            fn = cm[i, :].sum() - tp
+            fp = cm[:, i].sum() - tp
+            tn = total - (tp + fp + fn)
+            per_class_metrics[cls]["accuracy"].append((tp + tn) / total if total > 0 else 0.0)
+
+        fold_num += 1
+
+    # Fold-level summary
+    df_folds = pd.DataFrame(fold_results)
+    summary_row = {"Fold": "Mean ± Std"}
+    for col in df_folds.columns:
+        if col != "Fold":
+            summary_row[col] = f"{df_folds[col].mean():.4f} ± {df_folds[col].std():.4f}"
+    df_folds = pd.concat([df_folds, pd.DataFrame([summary_row])], ignore_index=True)
+
+    # Per-class summary
+    per_class_summary = []
+    for cls in label_encoder.classes_:
+        metrics_dict = per_class_metrics[cls]
+        summary = {"Class": cls}
+        for metric, values in metrics_dict.items():
+            summary[f"{metric} Mean"] = float(np.mean(values))
+            summary[f"{metric} Std"] = float(np.std(values))
+        per_class_summary.append(summary)
+    df_class = pd.DataFrame(per_class_summary)
+
+    # Save results
+    with pd.ExcelWriter(output_xlsx) as writer:
+        df_folds.to_excel(writer, sheet_name=f"{model_name}_Fold", index=False)
+        df_class.to_excel(writer, sheet_name=f"{model_name}_Class", index=False)
+
+    print(f"{model_name} metrics saved to {output_xlsx}")
